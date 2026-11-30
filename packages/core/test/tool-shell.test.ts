@@ -1644,6 +1644,28 @@ describe("ShellTool", () => {
     }),
   )
 
+  it.live("suppresses background cancel notices when torn down via Job.cancelSession", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const result = yield* executeTool(
+            registry,
+            call({ command: progressOverflowCommand(0, "release"), background: true }),
+          )
+          const id = ID.make(String(result.metadata?.shellID))
+          const jobs = yield* Job.Service
+          const shell = yield* Shell.Service
+          const sessions = yield* Session.Service
+          yield* jobs.cancelSession(sessionID)
+          expect((yield* shell.wait(id)).status).toBe("killed")
+          expect(yield* jobs.pendingBackground).toEqual([])
+          expect(yield* sessions.inbox(sessionID)).toEqual([])
+        }),
+      )
+    }),
+  )
+
   // Runs a program the way an automation does: no model, and the automation named on each tool call.
   const runAutomationCode = (registry: Tool.Interface, code: string) =>
     Effect.gen(function* () {

@@ -373,9 +373,10 @@ const extensionFunction = <R>(
   )
 }
 
-// A language program whose outcomes report the run's tool calls in place of its metadata.
+// A language program whose outcomes report the run's tool calls in place of its metadata, in a scope so extension
+// finalizers always run when the program finishes, throws, times out, suspends, or is interrupted.
 const reported = <R, E>(program: Language.Program<R, E>): Program<R, E> => ({
-  run: () => Effect.map(program.run(), outcome),
+  run: () => Effect.map(program.run(), outcome).pipe(Effect.scoped),
   suspend: (options) => Effect.map(program.suspend(options), outcome),
 })
 
