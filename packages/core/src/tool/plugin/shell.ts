@@ -177,8 +177,8 @@ const notify = Effect.fnUntraced(function* (
 ) {
   const info = (yield* jobs.wait({ id: input.id })).info
   if (!info || info.status === "running") return
-  // Session teardown (`cancelSession`) cancels jobs without emitting cancel notices.
-  if (info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
+  // Worker teardown (`cancelSession`) cancels jobs without emitting cancel notices.
+  if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
   if (CodeModeAgents.isStopping(input.sessionID) || (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID))) {
     if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
     return

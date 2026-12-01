@@ -339,3 +339,17 @@ describe("instructions", () => {
     expect(typeof llmOnly === "string" && llmOnly).not.toContain("await agent(")
   })
 })
+
+describe("sessionMarker and isClosedWorker", () => {
+  test("keys closed state strictly on durable closed: true rather than openWorkers membership", () => {
+    const id = "ses_worker_marker"
+    const unclosed = { [CodeModeAgents.METADATA_KEY]: { childID: id, structured: false } }
+    const closed = { [CodeModeAgents.METADATA_KEY]: { childID: id, structured: false, closed: true } }
+
+    expect(CodeModeAgents.sessionMarker(id, unclosed)).toEqual({ childID: id, structured: false })
+    expect(CodeModeAgents.sessionMarker(id, closed)).toEqual({ childID: id, structured: false, closed: true })
+    expect(CodeModeAgents.isClosedWorker(id, unclosed)).toBe(false)
+    expect(CodeModeAgents.isClosedWorker(id, closed)).toBe(true)
+    expect(CodeModeAgents.isClosedWorker("ses_other", closed)).toBe(false)
+  })
+})

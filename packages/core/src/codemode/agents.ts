@@ -30,6 +30,7 @@ export interface SessionMarker {
   readonly structured: boolean
   readonly schema?: JsonSchema.JsonSchema
   readonly wrapped?: boolean
+  readonly closed?: boolean
 }
 
 /** Reads the marker written on a child session created by `agent()` or `agents.start()`, ignoring inherited parent markers. */
@@ -44,12 +45,13 @@ export function sessionMarker(
     structured: entry.structured,
     ...(isRecord(entry.schema) ? { schema: entry.schema as JsonSchema.JsonSchema } : {}),
     ...(typeof entry.wrapped === "boolean" ? { wrapped: entry.wrapped } : {}),
+    ...(typeof entry.closed === "boolean" ? { closed: entry.closed } : {}),
   }
 }
 
-// Process-local registries for live worker handles and sessions currently being torn down.
-// A worker session accepts turns only while present in `openWorkers`; once released (or after a restart),
-// its durable `METADATA_KEY` marks it permanently closed (read-only).
+// Process-local registries for live worker handles in this process and sessions currently being torn down.
+// Durable read-only state is keyed strictly on `marker.closed === true` so historical children and live workers
+// owned by another process sharing the database are never falsely rejected as closed.
 const openWorkers = new Set<string>()
 const stoppingCounts = new Map<string, number>()
 
@@ -65,9 +67,9 @@ export function isOpenWorker(sessionID: string) {
   return openWorkers.has(sessionID)
 }
 
-/** True when this session was created as a Code Mode worker and is no longer owned by an open handle. */
+/** True when this worker session has been durably marked closed. */
 export function isClosedWorker(sessionID: string, metadata: Readonly<Record<string, unknown>> | undefined): boolean {
-  return sessionMarker(sessionID, metadata) !== undefined && !openWorkers.has(sessionID)
+  return sessionMarker(sessionID, metadata)?.closed === true
 }
 
 export function markStopping(sessionID: string) {
@@ -188,7 +190,7 @@ const guide = `## agent(), agents.start() and llm() in Code Mode
 
 Scripts you run with \`execute\` also have these globals:
 - \`await agent(prompt, { schema?, agent?, model?, effort?, label?, retries? })\` starts a subagent (default \`"general"\`, use \`"explore"\` for read-only work) in its own child session, waits for it, returns its final text or a value checked against \`schema\` (a JSON Schema object), and stops anything it left running.
-- \`await agents.start({ agent?, model?, effort?, label? })\` starts a reusable worker handle (\`id\`, \`await ask(message, { schema?, retries? })\`, \`await jobs()\`, \`await stop()\`, \`await close()\`). Handles close automatically when \`execute\` returns — put multi-turn \`w.ask()\` calls in the same \`execute\` script.
+- \`await agents.start({ agent?, model?, effort?, label? })\` starts a reusable worker handle (\`id\`, \`await ask(message, { schema?, retries? })\`, \`await jobs()\`, \`await stop()\`, \`await close()\`). Handles close automatically when \`execute\` returns — put multi-turn \`w.ask()\` calls in the same \`execute\` script; closed workers stay readable in history, not promptable.
 - \`await llm(prompt, { schema?, system?, model?, effort?, label?, retries? })\` makes one fast model call with no tools and no history (defaults to low reasoning effort). Use it whenever the script already has the text to classify, extract, summarize or verify.
 
 For speed, put scouting, per-item pipelining (\`Promise.all(items.map(async (item) => { const a = await ...; const b = a.flagged ? await ... : null; return ... }))\`), and writing final files in ONE \`execute\` call instead of bouncing intermediate results back to the main session between turns. Read small shared files once in the script and include them in prompts instead of having every worker re-read them. Pass \`effort: "low"\` to \`agent()\` for mechanical stages; omit or pass \`"high"\` for harder reasoning. After any usage/rate limit, no more calls start.

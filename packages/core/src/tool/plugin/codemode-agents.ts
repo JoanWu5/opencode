@@ -5,7 +5,7 @@ export * as CodeModeAgentsPlugin from "./codemode-agents.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Cause, Deferred, Effect, Exit, Result, type Schema, Scope } from "effect"
+import { Effect, Result, type Schema, Scope } from "effect"
 import { Agent } from "../../agent.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
 import { Config } from "../../config.js"
@@ -21,6 +21,7 @@ import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { toSessionError } from "../../session/to-session-error.js"
 import { Skill } from "../../skill.js"
+import { CodeModeWorker } from "./codemode-worker.js"
 import { resolveModelRef } from "./subagent.js"
 import skillContent from "./codemode-agents.md" with { type: "text" }
 
@@ -52,7 +53,7 @@ export const Plugin = {
         Effect.map((session) => {
           if (!CodeModeAgents.isOpenWorker(session.id)) return undefined
           const marker = CodeModeAgents.sessionMarker(session.id, session.metadata)
-          if (!marker?.structured || marker.schema === undefined) return undefined
+          if (!marker?.structured || marker.closed === true || marker.schema === undefined) return undefined
           return { schema: marker.schema, wrapped: marker.wrapped === true }
         }),
         Effect.orElseSucceed(() => undefined),
@@ -194,10 +195,11 @@ export const Plugin = {
         input.model === undefined ? (info.model ?? parent.model) : yield* resolveModelRef(models, input.model)
       const model = yield* applyEffort(models, baseModel, input.effort, false)
       const id = SessionSchema.ID.create()
-      const markerFor = (output?: CodeModeAgents.Output): Record<string, Schema.Json> => ({
+      const markerFor = (output?: CodeModeAgents.Output, closed?: boolean): Record<string, Schema.Json> => ({
         childID: id,
         structured: output !== undefined,
         ...(output === undefined ? {} : { schema: output.json as Schema.Json, wrapped: output.wrapped }),
+        ...(closed === true ? { closed: true } : {}),
       })
       // Uninterruptible once validation and permissions pass so session creation, live registration, mailbox startup,
       // and caller scope cleanup happen with no interruption boundary in between.
@@ -226,65 +228,13 @@ export const Plugin = {
             Effect.sync(() => CodeModeAgents.releaseWorker(child.id)),
           )
 
-          type AskMessage = {
-            readonly kind: "ask"
-            readonly input: CodeModeAgents.AskInput
-            readonly done: Deferred.Deferred<unknown, CodeModeAgents.CallError>
-          }
-          type StopMessage = {
-            readonly kind: "stop"
-            readonly done: Deferred.Deferred<void, CodeModeAgents.CallError>
-          }
-          type CloseMessage = {
-            readonly kind: "close"
-            readonly done: Deferred.Deferred<void>
-            readonly stops: ReadonlyArray<Deferred.Deferred<void, CodeModeAgents.CallError>>
-          }
-          type MailboxMessage = AskMessage | StopMessage | CloseMessage
-          type ActiveAsk = {
-            readonly kind: "ask"
-            readonly item: AskMessage
-            readonly cancel: Deferred.Deferred<void>
-          }
-
-          const turnGate: CodeModeAgents.TurnGate =
-            input.gate ??
-            ((effect, retries = 0) => effect.pipe(Effect.retry({ times: retries, while: (error) => !error.limit })))
-          const mailbox: Array<MailboxMessage> = []
-          const mailboxExited = Deferred.makeUnsafe<void>()
-          let wake = Deferred.makeUnsafe<void>()
-          let active: ActiveAsk | StopMessage | undefined
-          let closing: Deferred.Deferred<void> | undefined
-          let mailboxDead: CodeModeAgents.CallError | undefined
-
-          const signalWake = () => {
-            const current = wake
-            wake = Deferred.makeUnsafe<void>()
-            Deferred.doneUnsafe(current, Exit.void)
-          }
-
-          const closedError = () =>
-            new CodeModeAgents.CallError({ message: `Worker ${child.id} is closed.`, limit: false })
-
-          const stoppedError = () =>
-            new CodeModeAgents.CallError({
-              message: closing !== undefined ? `Worker ${child.id} is closed.` : `Worker ${child.id} was stopped.`,
-              limit: false,
-            })
-
-          const setMarker = (output?: CodeModeAgents.Output) =>
+          const setMarker = (output?: CodeModeAgents.Output, closed?: boolean) =>
             Effect.gen(function* () {
               const current = yield* sessions.get(child.id)
               yield* sessions.setMetadata({
                 sessionID: child.id,
-                metadata: { ...(current.metadata ?? {}), [CodeModeAgents.METADATA_KEY]: markerFor(output) },
+                metadata: { ...(current.metadata ?? {}), [CodeModeAgents.METADATA_KEY]: markerFor(output, closed) },
               })
-            })
-
-          const teardown = () =>
-            Effect.gen(function* () {
-              yield* setMarker(undefined).pipe(Effect.ignore)
-              yield* stopTree(child.id).pipe(Effect.ignore)
             })
 
           // Runs one turn until idle, admitting the prompt with resume: false so execution runs through sessions.resume.
@@ -319,9 +269,12 @@ export const Plugin = {
               return last
             }).pipe(Effect.mapError(callError))
 
-          const runAsk = (item: AskMessage): Effect.Effect<unknown, CodeModeAgents.CallError> =>
+          const runAsk = (
+            askInput: CodeModeAgents.AskInput,
+            isClosing: () => boolean,
+          ): Effect.Effect<unknown, CodeModeAgents.CallError> =>
             Effect.gen(function* () {
-              const output = item.input.output
+              const output = askInput.output
               const [beforeAsk] = yield* sessions.messages({
                 sessionID: child.id,
                 limit: 1,
@@ -331,15 +284,16 @@ export const Plugin = {
               const askAfterID = beforeAsk?.id
               const firstTurn = (yield* sessions.messages({ sessionID: child.id, limit: 1, type: "user" })).length === 0
               const promptText = firstTurn
-                ? frame(item.input.message, output !== undefined)
+                ? frame(askInput.message, output !== undefined)
                 : output === undefined
-                  ? item.input.message
-                  : followUpStructured(item.input.message)
+                  ? askInput.message
+                  : followUpStructured(askInput.message)
               return yield* Effect.gen(function* () {
                 if (output === undefined) {
                   const last = yield* drainTurn(promptText)
                   return last === undefined || last.id === askAfterID ? "" : SubagentCompletion.text(last)
                 }
+                if (isClosing()) return yield* fail(`Worker ${child.id} is closed.`)
                 yield* setMarker(output)
                 yield* drainTurn(promptText)
                 const first = yield* recordedOutput(child.id, output, askAfterID)
@@ -358,110 +312,13 @@ export const Plugin = {
                 Effect.ensuring(
                   output === undefined
                     ? Effect.void
-                    : Effect.suspend(() =>
-                        closing !== undefined ? Effect.void : setMarker(undefined).pipe(Effect.ignore),
-                      ),
+                    : Effect.suspend(() => (isClosing() ? Effect.void : setMarker(undefined).pipe(Effect.ignore))),
                 ),
               )
             }).pipe(Effect.mapError(callError))
 
-          const mailboxLoop = Effect.gen(function* () {
-            while (true) {
-              const next = yield* Effect.sync(() => {
-                const item = mailbox.shift()
-                if (item === undefined) return { kind: "empty" as const, wait: wake }
-                if (item.kind === "ask") {
-                  const turn: ActiveAsk = { kind: "ask", item, cancel: Deferred.makeUnsafe<void>() }
-                  active = turn
-                  return turn
-                }
-                if (item.kind === "stop") active = item
-                return item
-              })
-              if (next.kind === "empty") {
-                yield* Deferred.await(next.wait)
-                continue
-              }
-              if (next.kind === "close") {
-                yield* teardown()
-                yield* Effect.sync(() => {
-                  for (const pendingStop of next.stops) Deferred.doneUnsafe(pendingStop, Exit.void)
-                  Deferred.doneUnsafe(next.done, Exit.void)
-                })
-                return
-              }
-              if (next.kind === "stop") {
-                yield* cancelPendingInbox(child.id)
-                yield* sessions.interrupt(child.id)
-                yield* sessions.wait(child.id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
-                yield* cancelPendingInbox(child.id)
-                yield* Effect.sync(() => {
-                  Deferred.doneUnsafe(next.done, Exit.void)
-                  active = undefined
-                })
-                continue
-              }
-              const outcome = Deferred.isDoneUnsafe(next.cancel)
-                ? Result.fail(stoppedError())
-                : yield* Effect.result(
-                    Effect.raceFirst(
-                      turnGate(runAsk(next.item), next.item.input.retries ?? 0),
-                      Deferred.await(next.cancel).pipe(
-                        Effect.andThen(Effect.suspend(() => Effect.fail(stoppedError()))),
-                      ),
-                    ),
-                  )
-              yield* Effect.sync(() => {
-                Deferred.doneUnsafe(
-                  next.item.done,
-                  Result.isSuccess(outcome) ? Exit.succeed(outcome.success) : Exit.fail(outcome.failure),
-                )
-                active = undefined
-              })
-            }
-          })
-
-          yield* Effect.interruptible(mailboxLoop).pipe(
-            Effect.onExit((exit) =>
-              Effect.sync(() => {
-                if (Exit.isFailure(exit)) {
-                  const error = Cause.hasInterruptsOnly(exit.cause)
-                    ? closedError()
-                    : callError(Cause.squash(exit.cause))
-                  mailboxDead ??= error
-                  if (active !== undefined) {
-                    if (active.kind === "ask") Deferred.doneUnsafe(active.item.done, Exit.fail(error))
-                    if (active.kind === "stop") Deferred.doneUnsafe(active.done, Exit.fail(error))
-                    active = undefined
-                  }
-                  for (const item of mailbox.splice(0)) {
-                    if (item.kind === "ask") Deferred.doneUnsafe(item.done, Exit.fail(error))
-                    if (item.kind === "stop") Deferred.doneUnsafe(item.done, Exit.fail(error))
-                  }
-                }
-                Deferred.doneUnsafe(mailboxExited, Exit.void)
-              }),
-            ),
-            Effect.forkIn(workerScope, { startImmediately: true, uninterruptible: false }),
-          )
-
-          const ask = (askInput: CodeModeAgents.AskInput): Effect.Effect<unknown, CodeModeAgents.CallError> => {
-            if (closing !== undefined) return Effect.fail(closedError())
-            if (mailboxDead !== undefined) return Effect.fail(mailboxDead)
-            const item: AskMessage = {
-              kind: "ask",
-              input: askInput,
-              done: Deferred.makeUnsafe<unknown, CodeModeAgents.CallError>(),
-            }
-            mailbox.push(item)
-            signalWake()
-            return Deferred.await(item.done)
-          }
-
-          const workerJobs = (): Effect.Effect<ReadonlyArray<CodeModeAgents.WorkerJob>, CodeModeAgents.CallError> => {
-            if (closing !== undefined) return Effect.fail(closedError())
-            if (mailboxDead !== undefined) return Effect.fail(mailboxDead)
-            return jobs.backgroundJobs.pipe(
+          const listJobs = (): Effect.Effect<ReadonlyArray<CodeModeAgents.WorkerJob>, CodeModeAgents.CallError> =>
+            jobs.backgroundJobs.pipe(
               Effect.map((items) =>
                 items.flatMap((item): ReadonlyArray<CodeModeAgents.WorkerJob> => {
                   if (item.sessionID !== child.id || item.status !== "running") return []
@@ -493,70 +350,29 @@ export const Plugin = {
               ),
               Effect.mapError(callError),
             )
-          }
 
-          const stopTurn = (): Effect.Effect<void, CodeModeAgents.CallError> => {
-            if (closing !== undefined) return Effect.fail(closedError())
-            if (mailboxDead !== undefined) return Effect.fail(mailboxDead)
-            const err = stoppedError()
-            const kept: Array<MailboxMessage> = []
-            for (const item of mailbox.splice(0)) {
-              if (item.kind === "ask") {
-                Deferred.doneUnsafe(item.done, Exit.fail(err))
-                continue
-              }
-              kept.push(item)
-            }
-            const done = Deferred.makeUnsafe<void, CodeModeAgents.CallError>()
-            mailbox.push(...kept, { kind: "stop", done })
-            if (active?.kind === "ask") Deferred.doneUnsafe(active.cancel, Exit.void)
-            signalWake()
-            return Deferred.await(done)
-          }
-
-          const close = (): Effect.Effect<void> => {
-            if (closing !== undefined) return Effect.uninterruptible(Deferred.await(closing))
-            const finished = Deferred.makeUnsafe<void>()
-            const handled = Deferred.makeUnsafe<void>()
-            closing = finished
-            CodeModeAgents.releaseWorker(child.id)
-            CodeModeAgents.markStopping(child.id)
-            const err = closedError()
-            const stops: Array<Deferred.Deferred<void, CodeModeAgents.CallError>> = []
-            for (const item of mailbox.splice(0)) {
-              if (item.kind === "ask") Deferred.doneUnsafe(item.done, Exit.fail(err))
-              if (item.kind === "stop") stops.push(item.done)
-            }
-            if (active?.kind === "ask") Deferred.doneUnsafe(active.cancel, Exit.void)
-            mailbox.push({ kind: "close", done: handled, stops })
-            signalWake()
-            return Effect.uninterruptible(
-              Effect.gen(function* () {
-                yield* Effect.raceFirst(Deferred.await(handled), Deferred.await(mailboxExited))
-                if (!Deferred.isDoneUnsafe(handled)) {
-                  yield* teardown()
-                  for (const pendingStop of stops) Deferred.doneUnsafe(pendingStop, Exit.void)
-                  Deferred.doneUnsafe(handled, Exit.void)
-                }
-                yield* Scope.close(workerScope, Exit.void)
-              }).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    CodeModeAgents.unmarkStopping(child.id)
-                    Deferred.doneUnsafe(finished, Exit.void)
-                  }),
-                ),
-              ),
-            )
-          }
-
-          const worker: CodeModeAgents.Worker = {
+          const worker = yield* CodeModeWorker.make({
             id: child.id,
-            ask,
-            jobs: workerJobs,
-            stop: stopTurn,
-            close,
-          }
+            scope: workerScope,
+            gate:
+              input.gate ??
+              ((effect, retries = 0) => effect.pipe(Effect.retry({ times: retries, while: (error) => !error.limit }))),
+            runAsk,
+            listJobs,
+            onStop: () =>
+              Effect.gen(function* () {
+                yield* cancelPendingInbox(child.id)
+                yield* sessions.interrupt(child.id)
+                yield* sessions.wait(child.id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+                yield* cancelPendingInbox(child.id)
+              }),
+            onClose: () =>
+              Effect.gen(function* () {
+                yield* setMarker(undefined, true).pipe(Effect.ignore)
+                yield* stopTree(child.id).pipe(Effect.ignore)
+              }),
+            callError,
+          })
           if (input.onStart !== undefined) yield* input.onStart(worker)
           return worker
         }),

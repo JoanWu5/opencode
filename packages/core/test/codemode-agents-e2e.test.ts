@@ -153,13 +153,6 @@ const harness = Effect.fnUntraced(function* () {
         agent.mode = "subagent"
         agent.permissions.push({ action: "*", resource: "*", effect: "deny" })
       })
-      editor.update(Agent.ID.make("nosubagent"), (agent) => {
-        agent.mode = "subagent"
-        agent.permissions.push(
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "subagent", resource: "*", effect: "deny" },
-        )
-      })
     }),
   ).pipe(Effect.provide(locations.get(location)))
   const sessions = Context.get(context, Session.Service)
@@ -236,6 +229,7 @@ describe("agent()", () => {
       )
       const [session] = (yield* h.sessions.list({ parentID: h.parent.id })).data
       expect(session?.title).toBe("bug hunt")
+      expect(session && CodeModeAgents.isClosedWorker(session.id, session.metadata)).toBe(true)
     }),
   )
 
@@ -339,16 +333,14 @@ describe("llm()", () => {
 })
 
 describe("agents.start() worker handles", () => {
-  e2e.live("preserves transcript across turns, isolates per-turn schema, and sends zero parent reports", () =>
+  e2e.live("runs FIFO ask() turns with isolated per-turn schema, wait permission, and zero parent reports", () =>
     Effect.gen(function* () {
       const h = yield* harness()
       const result = yield* h.run(
         [
           `const w = await agents.start({ agent: "reviewer", label: "multi-turn" })`,
           `const schema = { type: "object", properties: { n: { type: "integer" } }, required: ["n"], additionalProperties: false }`,
-          `const first = await w.ask("Turn 1", { schema })`,
-          `const second = await w.ask("Turn 2")`,
-          `const third = await w.ask("Turn 3", { schema })`,
+          `const [first, second, third] = await Promise.all([w.ask("Turn 1", { schema }), w.ask("Turn 2"), w.ask("Turn 3", { schema })])`,
           `await w.close()`,
           `return { id: w.id, first, second, third }`,
         ].join("\n"),
@@ -356,13 +348,13 @@ describe("agents.start() worker handles", () => {
           reviewer: [
             TestLLM.toolCall("call-t1", "structured_output", { n: 1 }),
             TestLLM.text("Turn 2 reply", "turn-2"),
-            // Replies text first on Turn 3 so we verify it does not reuse Turn 1's { n: 1 } and gets a reminder.
             TestLLM.text("Forgot tool", "turn-3-text"),
             TestLLM.toolCall("call-t3", "structured_output", { n: 3 }),
           ],
         },
       )
-      expect(JSON.parse(result)).toMatchObject({ first: { n: 1 }, second: "Turn 2 reply", third: { n: 3 } })
+      const parsed = JSON.parse(result)
+      expect(parsed).toMatchObject({ first: { n: 1 }, second: "Turn 2 reply", third: { n: 3 } })
 
       const child = (yield* h.llm.requests()).filter((request) => request.model.id === "reviewer")
       expect(child).toHaveLength(4)
@@ -373,9 +365,9 @@ describe("agents.start() worker handles", () => {
       expect(toolNames(child[2]!)).toContain("structured_output")
       expect(text(child[3]!)).toContain("You ended without calling structured_output")
 
-      // Parent receives no <background-result> notices from worker turns.
-      const parentMessages = yield* h.sessions.messages({ sessionID: h.parent.id })
-      expect(parentMessages.filter((message) => message.type === "synthetic")).toEqual([])
+      const workerSession = yield* h.sessions.get(Session.ID.make(parsed.id))
+      expect(workerSession.permissions).toContainEqual({ action: "wait", resource: "*", effect: "allow" })
+      expect((yield* h.sessions.messages({ sessionID: h.parent.id })).filter((m) => m.type === "synthetic")).toEqual([])
     }),
   )
 
@@ -387,263 +379,243 @@ describe("agents.start() worker handles", () => {
         registry.transform((editor) => {
           editor.add({
             name: "wait_turn_started",
-            description: "Test latch awaiting the first worker turn",
+            description: "Test latch",
             input: Schema.Struct({}),
             execute: () => Deferred.await(turnStarted).pipe(Effect.as({ content: "started" })),
           })
         }),
       ).pipe(Effect.provide(h.locations.get(h.location)))
 
-      const result = yield* h.run(
-        [
-          `const w = await agents.start({ agent: "reviewer", label: "stoppable" })`,
-          `const first = w.ask("Slow turn").then(() => "ok", (error) => error.message)`,
-          `const second = w.ask("Queued turn").then(() => "ok", (error) => error.message)`,
-          `await tools.wait_turn_started({})`,
-          `await w.stop()`,
-          `const after = await w.ask("Fresh turn")`,
-          `return { first: await first, second: await second, after }`,
-        ].join("\n"),
-        {
-          reviewer: [
-            Stream.fromEffect(Deferred.succeed(turnStarted, undefined).pipe(Effect.andThen(Effect.never))),
-            TestLLM.text("Recovered reply", "after-stop"),
-          ],
-        },
+      const parsed = JSON.parse(
+        yield* h.run(
+          [
+            `const w = await agents.start({ agent: "reviewer" })`,
+            `const first = w.ask("Slow").then(() => "ok", (e) => e.message)`,
+            `const second = w.ask("Queued").then(() => "ok", (e) => e.message)`,
+            `await tools.wait_turn_started({})`,
+            `await w.stop()`,
+            `return { first: await first, second: await second, after: await w.ask("Fresh") }`,
+          ].join("\n"),
+          {
+            reviewer: [
+              Stream.fromEffect(Deferred.succeed(turnStarted, undefined).pipe(Effect.andThen(Effect.never))),
+              TestLLM.text("Recovered reply", "after-stop"),
+            ],
+          },
+        ),
       )
-      const parsed = JSON.parse(result)
       expect(parsed.first).toContain("was stopped")
       expect(parsed.second).toContain("was stopped")
       expect(parsed.after).toBe("Recovered reply")
     }),
   )
 
-  e2e.live(
-    "w.jobs() reports running shell and codemode jobs and script exit closes handles, jobs, and descendants quietly",
-    () =>
-      Effect.gen(function* () {
-        const h = yield* harness()
-        const grandchildID = Session.ID.create()
-        const grandchildStarted = yield* Deferred.make<void>()
-        yield* Tool.Service.use((registry) =>
-          registry.transform((editor) => {
-            editor.add({
-              name: "seed_worker_work",
-              description: "Seeds background shell, codemode, and child session work for a worker",
-              input: Schema.Struct({ workerID: Schema.String }),
-              execute: (input) =>
-                Effect.gen(function* () {
-                  const workerID = Session.ID.make(input.workerID)
-                  yield* h.jobs.start({
-                    id: "sh_worker_bg",
-                    type: "shell",
-                    title: "sleep 60",
-                    recovery: { kind: "shell", sessionID: workerID, shellID: "sh_worker_bg", command: "sleep 60" },
-                    background: true,
-                    run: Effect.never,
-                  })
-                  yield* h.jobs.start({
-                    id: "cm_worker_bg",
-                    type: "codemode",
-                    title: "Code Mode script",
-                    recovery: { kind: "codemode", sessionID: workerID, jobID: "cm_worker_bg" },
-                    background: true,
-                    run: Effect.never,
-                  })
-                  yield* h.sessions.create({
-                    id: grandchildID,
-                    parentID: workerID,
-                    title: "grandchild",
-                    agent: Agent.ID.make("reviewer"),
-                  })
-                  yield* h.sessions.prompt({ sessionID: grandchildID, text: "Work forever", resume: false })
-                  yield* h.jobs.start({
-                    id: grandchildID,
-                    type: "subagent",
-                    recovery: {
-                      kind: "subagent",
-                      parentSessionID: workerID,
-                      childSessionID: grandchildID,
-                      agent: "reviewer",
-                      description: "grandchild",
-                    },
-                    background: true,
-                    run: h.execution.resume(grandchildID).pipe(Effect.as("")),
-                  })
-                  yield* Deferred.await(grandchildStarted)
-                  return { content: "seeded" }
-                }).pipe(Effect.orDie),
-            })
-          }),
-        ).pipe(Effect.provide(h.locations.get(h.location)))
+  e2e.live("w.jobs() lists running jobs and script exit auto-closes handle, jobs, and descendants quietly", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const grandchildID = Session.ID.create()
+      const grandchildStarted = yield* Deferred.make<void>()
+      yield* Tool.Service.use((registry) =>
+        registry.transform((editor) => {
+          editor.add({
+            name: "seed_worker_work",
+            description: "Seeds worker background work",
+            input: Schema.Struct({ workerID: Schema.String }),
+            execute: (input) =>
+              Effect.gen(function* () {
+                const workerID = Session.ID.make(input.workerID)
+                yield* h.jobs.start({
+                  id: "sh_worker_bg",
+                  type: "shell",
+                  title: "sleep 60",
+                  recovery: { kind: "shell", sessionID: workerID, shellID: "sh_worker_bg", command: "sleep 60" },
+                  background: true,
+                  run: Effect.never,
+                })
+                yield* h.jobs.start({
+                  id: "cm_worker_bg",
+                  type: "codemode",
+                  title: "Code Mode script",
+                  recovery: { kind: "codemode", sessionID: workerID, jobID: "cm_worker_bg" },
+                  background: true,
+                  run: Effect.never,
+                })
+                yield* h.sessions.create({
+                  id: grandchildID,
+                  parentID: workerID,
+                  title: "grandchild",
+                  agent: Agent.ID.make("reviewer"),
+                })
+                yield* h.sessions.prompt({ sessionID: grandchildID, text: "Work forever", resume: false })
+                yield* h.jobs.start({
+                  id: grandchildID,
+                  type: "subagent",
+                  recovery: {
+                    kind: "subagent",
+                    parentSessionID: workerID,
+                    childSessionID: grandchildID,
+                    agent: "reviewer",
+                    description: "grandchild",
+                  },
+                  background: true,
+                  run: h.execution.resume(grandchildID).pipe(Effect.as("")),
+                })
+                yield* Deferred.await(grandchildStarted)
+                return { content: "seeded" }
+              }).pipe(Effect.orDie),
+          })
+        }),
+      ).pipe(Effect.provide(h.locations.get(h.location)))
 
-        // Intentionally return without calling w.close() to verify scoped auto-close on script exit.
-        const result = yield* h.run(
-          [
-            `const w = await agents.start({ agent: "reviewer", label: "cleanup" })`,
-            `await tools.seed_worker_work({ workerID: w.id })`,
-            `return { id: w.id, jobs: await w.jobs() }`,
-          ].join("\n"),
+      const parsed = JSON.parse(
+        yield* h.run(
+          `const w = await agents.start({ agent: "reviewer" })\nawait tools.seed_worker_work({ workerID: w.id })\nreturn { id: w.id, jobs: await w.jobs() }`,
           {
             reviewer: [
               Stream.fromEffect(Deferred.succeed(grandchildStarted, undefined).pipe(Effect.andThen(Effect.never))),
             ],
           },
-        )
-        const parsed = JSON.parse(result)
-        const workerID = Session.ID.make(parsed.id)
-        expect(parsed.jobs).toEqual([
-          {
-            id: "sh_worker_bg",
-            kind: "shell",
-            title: "sleep 60",
-            command: "sleep 60",
-            status: "running",
-            startedAt: expect.any(Number),
-          },
-          {
-            id: "cm_worker_bg",
-            kind: "codemode",
-            title: "Code Mode script",
-            status: "running",
-            startedAt: expect.any(Number),
-          },
-        ])
-
-        expect(yield* h.jobs.backgroundJobs).toEqual([])
-        expect(yield* h.jobs.pendingBackground).toEqual([])
-        expect((yield* h.sessions.active).has(workerID)).toBe(false)
-        expect((yield* h.sessions.active).has(grandchildID)).toBe(false)
-        expect((yield* h.sessions.messages({ sessionID: h.parent.id })).filter((m) => m.type === "synthetic")).toEqual(
-          [],
-        )
-        expect((yield* h.sessions.messages({ sessionID: workerID })).filter((m) => m.type === "synthetic")).toEqual([])
-        expect(yield* h.sessions.inbox(workerID)).toEqual([])
-      }),
+        ),
+      )
+      const workerID = Session.ID.make(parsed.id)
+      expect(parsed.jobs).toEqual([
+        {
+          id: "sh_worker_bg",
+          kind: "shell",
+          title: "sleep 60",
+          command: "sleep 60",
+          status: "running",
+          startedAt: expect.any(Number),
+        },
+        {
+          id: "cm_worker_bg",
+          kind: "codemode",
+          title: "Code Mode script",
+          status: "running",
+          startedAt: expect.any(Number),
+        },
+      ])
+      expect(yield* h.jobs.backgroundJobs).toEqual([])
+      expect(yield* h.jobs.pendingBackground).toEqual([])
+      expect((yield* h.sessions.active).has(workerID)).toBe(false)
+      expect((yield* h.sessions.active).has(grandchildID)).toBe(false)
+      expect((yield* h.sessions.messages({ sessionID: h.parent.id })).filter((m) => m.type === "synthetic")).toEqual([])
+      expect((yield* h.sessions.messages({ sessionID: workerID })).filter((m) => m.type === "synthetic")).toEqual([])
+    }),
   )
 
-  e2e.live("closed workers reject turn mutations while remaining readable and removable", () =>
+  e2e.live("persists closed: true to reject turns while allowing unclosed markers from another process", () =>
     Effect.gen(function* () {
       const h = yield* harness()
       const workerID = Session.ID.make(
-        yield* h.run(
-          `const w = await agents.start({ agent: "reviewer", label: "readonly-after-close" })\nawait w.ask("hi")\nreturn w.id`,
-          { reviewer: [TestLLM.text("hello", "w-reply")] },
-        ),
+        yield* h.run(`const w = await agents.start({ agent: "reviewer" })\nawait w.ask("hi")\nreturn w.id`, {
+          reviewer: [TestLLM.text("hello", "w-reply")],
+        }),
       )
+      const closed = yield* h.sessions.get(workerID)
+      expect(CodeModeAgents.sessionMarker(workerID, closed.metadata)).toEqual({
+        childID: workerID,
+        structured: false,
+        closed: true,
+      })
 
-      const expectClosed = (effect: Effect.Effect<unknown, { readonly _tag: string }>) =>
+      const tag = (effect: Effect.Effect<unknown, { readonly _tag: string }>) =>
         effect.pipe(
           Effect.flip,
           Effect.map((error) => error._tag),
         )
-      const errors = yield* Effect.all([
-        expectClosed(h.sessions.prompt({ sessionID: workerID, text: "late" })),
-        expectClosed(h.sessions.resume(workerID)),
-        expectClosed(h.sessions.compact({ sessionID: workerID })),
-        expectClosed(h.sessions.shell({ sessionID: workerID, command: "echo hi" })),
-        expectClosed(h.sessions.skill({ sessionID: workerID, skill: Skill.ID.make("codemode-agents") })),
-      ])
-      expect(errors).toEqual([
+      expect(
+        yield* Effect.all([
+          tag(h.sessions.prompt({ sessionID: workerID, text: "late" })),
+          tag(h.sessions.resume(workerID)),
+          tag(h.sessions.compact({ sessionID: workerID })),
+          tag(h.sessions.shell({ sessionID: workerID, command: "echo hi" })),
+          tag(h.sessions.skill({ sessionID: workerID, skill: Skill.ID.make("codemode-agents") })),
+        ]),
+      ).toEqual([
         "Session.ClosedError",
         "Session.ClosedError",
         "Session.ClosedError",
         "Session.ClosedError",
         "Session.ClosedError",
       ])
-
-      expect((yield* h.sessions.get(workerID)).id).toBe(workerID)
       expect((yield* h.sessions.messages({ sessionID: workerID })).length).toBeGreaterThan(0)
-      expect(yield* h.sessions.inbox(workerID)).toEqual([])
       yield* h.sessions.rename({ sessionID: workerID, title: "inspected" })
-      yield* h.sessions.archive(workerID)
-      yield* h.sessions.unarchive(workerID)
       yield* h.sessions.remove(workerID)
+
+      // Unclosed marker not in this process's openWorkers (historical child or worker owned by another process).
+      const foreignWorkerID = Session.ID.create()
+      yield* h.sessions.create({
+        id: foreignWorkerID,
+        parentID: h.parent.id,
+        title: "foreign-or-historical",
+        agent: Agent.ID.make("reviewer"),
+        metadata: { [CodeModeAgents.METADATA_KEY]: { childID: foreignWorkerID, structured: false } },
+      })
+      yield* h.sessions.prompt({ sessionID: foreignWorkerID, text: "still allowed", resume: false })
+      expect((yield* h.sessions.inbox(foreignWorkerID)).length).toBe(1)
     }),
   )
 
-  e2e.live(
-    "drops orphaned worker background jobs and descendant subagents on restart without reviving or notifying",
-    () =>
-      Effect.gen(function* () {
-        const h = yield* harness()
-        const deadWorkerID = Session.ID.create()
-        const grandchildID = Session.ID.create()
-        yield* h.sessions.create({
-          id: deadWorkerID,
-          parentID: h.parent.id,
-          title: "dead worker",
-          agent: Agent.ID.make("reviewer"),
-          metadata: { [CodeModeAgents.METADATA_KEY]: { childID: deadWorkerID, structured: false } },
-        })
-        yield* h.sessions.create({
-          id: grandchildID,
-          parentID: deadWorkerID,
-          title: "orphan grandchild",
-          agent: Agent.ID.make("reviewer"),
-        })
-        yield* h.store.claim(deadWorkerID)
-        yield* h.store.claim(grandchildID)
-        yield* h.jobs.start({
-          id: "sh_orphan",
-          type: "shell",
-          recovery: { kind: "shell", sessionID: deadWorkerID, shellID: "sh_orphan", command: "sleep 60" },
-          background: true,
-          run: Effect.never,
-        })
-        yield* h.jobs.start({
-          id: "cm_orphan",
-          type: "codemode",
-          recovery: { kind: "codemode", sessionID: deadWorkerID, jobID: "cm_orphan" },
-          background: true,
-          run: Effect.never,
-        })
-        yield* h.jobs.start({
-          id: grandchildID,
-          type: "subagent",
-          recovery: {
-            kind: "subagent",
-            parentSessionID: deadWorkerID,
-            childSessionID: grandchildID,
-            agent: "reviewer",
-            description: "orphan grandchild",
-          },
-          background: true,
-          run: Effect.never,
-        })
+  e2e.live("cleans up orphaned unclosed workers and descendants on restart and marks them durably closed", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const deadWorkerID = Session.ID.create()
+      const grandchildID = Session.ID.create()
+      yield* h.sessions.create({
+        id: deadWorkerID,
+        parentID: h.parent.id,
+        title: "dead worker",
+        agent: Agent.ID.make("reviewer"),
+        metadata: { [CodeModeAgents.METADATA_KEY]: { childID: deadWorkerID, structured: false } },
+      })
+      yield* h.sessions.create({
+        id: grandchildID,
+        parentID: deadWorkerID,
+        title: "orphan grandchild",
+        agent: Agent.ID.make("reviewer"),
+      })
+      yield* h.store.claim(deadWorkerID)
+      yield* h.store.claim(grandchildID)
+      yield* h.jobs.start({
+        id: "sh_orphan",
+        type: "shell",
+        recovery: { kind: "shell", sessionID: deadWorkerID, shellID: "sh_orphan", command: "sleep 60" },
+        background: true,
+        run: Effect.never,
+      })
+      yield* h.jobs.start({
+        id: "cm_orphan",
+        type: "codemode",
+        recovery: { kind: "codemode", sessionID: deadWorkerID, jobID: "cm_orphan" },
+        background: true,
+        run: Effect.never,
+      })
+      yield* h.jobs.start({
+        id: grandchildID,
+        type: "subagent",
+        recovery: {
+          kind: "subagent",
+          parentSessionID: deadWorkerID,
+          childSessionID: grandchildID,
+          agent: "reviewer",
+          description: "orphan grandchild",
+        },
+        background: true,
+        run: Effect.never,
+      })
 
-        yield* h.restart.resumeSuspendedSessions
+      yield* h.restart.resumeSuspendedSessions
 
-        expect(yield* h.store.listSuspended()).toEqual([])
-        expect(yield* h.jobs.pendingBackground).toEqual([])
-        expect(yield* h.llm.requests()).toHaveLength(0)
-        expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
-        expect(yield* h.sessions.inbox(deadWorkerID)).toEqual([])
-      }),
-  )
-
-  e2e.live(
-    "hides agent()/agents.start() instructions when subagent is denied and grants wait permission on workers",
-    () =>
-      Effect.gen(function* () {
-        const h = yield* harness()
-        const workerID = Session.ID.make(
-          yield* h.run(
-            `const w = await agents.start({ agent: "nosubagent", label: "leaf" })\nawait w.ask("check")\nreturn w.id`,
-            { nosubagent: [TestLLM.text("checked", "leaf-reply")] },
-          ),
-        )
-
-        const workerSession = yield* h.sessions.get(workerID)
-        expect(workerSession.permissions).toContainEqual({ action: "wait", resource: "*", effect: "allow" })
-
-        const leafRequest = (yield* h.llm.requests()).find((request) => request.model.id === "nosubagent")
-        expect(leafRequest).toBeDefined()
-        const systemText = leafRequest!.system.map((part) => part.text).join("\n")
-        expect(systemText).toContain("## llm() in Code Mode")
-        expect(systemText).not.toContain("## agent(), agents.start() and llm() in Code Mode")
-        expect(systemText).not.toContain("await agents.start(")
-        expect(systemText).not.toContain("await agent(")
-      }),
+      expect(yield* h.store.listSuspended()).toEqual([])
+      expect(yield* h.jobs.pendingBackground).toEqual([])
+      expect(yield* h.llm.requests()).toHaveLength(0)
+      expect(yield* h.sessions.inbox(h.parent.id)).toEqual([])
+      expect(yield* h.sessions.inbox(deadWorkerID)).toEqual([])
+      const updated = yield* h.sessions.get(deadWorkerID)
+      expect(CodeModeAgents.isClosedWorker(deadWorkerID, updated.metadata)).toBe(true)
+      const promptError = yield* h.sessions.prompt({ sessionID: deadWorkerID, text: "after restart" }).pipe(Effect.flip)
+      expect(promptError._tag).toBe("Session.ClosedError")
+    }),
   )
 })

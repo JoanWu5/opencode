@@ -58,7 +58,7 @@ export const make = Effect.fn("Session.make")(function* () {
     return session
   })
   const requireOpen = (session: SessionSchema.Info) =>
-    CodeModeAgents.isClosedWorker(session.id, session.metadata)
+    CodeModeAgents.isClosedWorker(session.id, session.metadata) || CodeModeAgents.isStopping(session.id)
       ? Effect.fail(new ClosedError({ sessionID: session.id }))
       : Effect.void
   const message = Effect.fn("Session.message")(function* (sessionID: SessionSchema.ID, messageID: SessionMessage.ID) {

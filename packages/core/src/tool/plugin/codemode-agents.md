@@ -28,7 +28,7 @@ Options (anything else is an error):
 
 The child starts with no context: put everything it needs in the prompt (paths, what to look for, what to return). It gets the project's instructions files itself. Its result goes to your script, not to a person, so ask for data, not prose.
 
-Each child is a normal session the user can inspect. `agent()` rejects when the child fails, and stopping or finishing the script stops its children and any background jobs they left running.
+Each child stays readable in history and the UI once closed, but cannot be prompted after it closes. `agent()` rejects when the child fails, and stopping or finishing the script stops its children and any background jobs they left running.
 
 ## agents.start()
 
@@ -64,7 +64,7 @@ Handle properties and methods:
 - `await worker.ask(message, { schema?, retries? })`: runs a turn on the worker's transcript and returns its reply (or a value checked against `schema`, scoped to that turn only). Multiple `ask()` calls on the same handle run one at a time in FIFO order.
 - `await worker.jobs()`: returns currently running background `shell` and `codemode` jobs owned by the worker (`{ id, kind, title, command?, status: "running", startedAt }`).
 - `await worker.stop()`: cancels the worker's active `ask()` turn and any queued `ask()` calls without closing the handle, so you can call `worker.ask()` again afterwards.
-- `await worker.close()`: idempotently closes the worker, cancels any background jobs and child sessions it started, and leaves its transcript read-only.
+- `await worker.close()`: idempotently closes the worker, cancels any background jobs and child sessions it started, and leaves its transcript readable in history and the UI, not promptable.
 
 Handles close automatically when `execute` returns, throws, times out, or is interrupted — put multi-turn `worker.ask()` calls in the same `execute` script.
 

@@ -426,8 +426,10 @@ export const layer = (options?: Options) =>
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
           const allPending = yield* jobs.pendingBackground
-          // Dead Code Mode workers (and their descendants) have no surviving script to resume them:
-          // drop their orphaned jobs, stop any daemon shells they left running, and release their claims.
+          // Dead Code Mode workers (closed or orphaned unclosed workers with no surviving script) and their
+          // descendants: drop their orphaned jobs, stop any daemon shells they left running, release their claims,
+          // and persist `closed: true` on orphaned workers.
+          const orphanedWorkers = new Map<SessionSchema.ID, SessionSchema.Info>()
           const deadWorkerCache = new Map<SessionSchema.ID, boolean>()
           const isDeadWorkerTree = Effect.fnUntraced(function* (
             sessionID: SessionSchema.ID,
@@ -447,9 +449,17 @@ export const layer = (options?: Options) =>
               path.push(current)
               const session: SessionSchema.Info | undefined = yield* store.get(current)
               if (!session) break
-              if (CodeModeAgents.isClosedWorker(session.id, session.metadata)) {
-                dead = true
-                break
+              const marker = CodeModeAgents.sessionMarker(session.id, session.metadata)
+              if (marker !== undefined) {
+                if (marker.closed === true) {
+                  dead = true
+                  break
+                }
+                if (!active.has(session.id) && !CodeModeAgents.isOpenWorker(session.id)) {
+                  orphanedWorkers.set(session.id, session)
+                  dead = true
+                  break
+                }
               }
               current = session.parentID
             }
@@ -507,6 +517,17 @@ export const layer = (options?: Options) =>
               )
             }
             yield* store.release(sessionID)
+          }
+          for (const session of orphanedWorkers.values()) {
+            yield* sessions
+              .setMetadata({
+                sessionID: session.id,
+                metadata: {
+                  ...(session.metadata ?? {}),
+                  [CodeModeAgents.METADATA_KEY]: { childID: session.id, structured: false, closed: true },
+                },
+              })
+              .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
           }
           const children = new Set(
             pending.flatMap((background) =>
@@ -599,7 +620,11 @@ export const layer = (options?: Options) =>
               // Code Mode scripts do not suspend/resume yet, so an agent() child whose script died on restart has
               // nobody awaiting it; release its claim instead of reviving an orphan run.
               const session = yield* store.get(sessionID)
-              if (session && CodeModeAgents.sessionMarker(session.id, session.metadata) !== undefined) {
+              if (
+                session &&
+                CodeModeAgents.sessionMarker(session.id, session.metadata) !== undefined &&
+                !CodeModeAgents.isOpenWorker(session.id)
+              ) {
                 suspended.delete(sessionID)
                 yield* store.release(sessionID)
                 return false
